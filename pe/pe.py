@@ -348,21 +348,101 @@ def icons_from_resource_tree(binary):
     return icons
 
 
-def lookup_signer_family(database, family_index=-1, sha1=None, sha256=None, md5=None, serial=None):
+def lookup_signer_family(database, sha1=None, sha256=None, md5=None, serial=None):
+    """Look up a certificate in a blocklist by its digests and serial number.
+
+    Returns:
+        list[tuple[str, str, str]]: A (hash type, value, malware family) tuple per match.
+    """
     results = []
-    if sha1 is not None and "SHA1" in database:
-        if sha1 in database["SHA1"]:
-            results.append(("SHA1", sha1, database["SHA1"][sha1][family_index]))
-    if sha256 is not None and "SHA256" in database:
-        if sha256 in database["SHA256"]:
-            results.append(("SHA256", sha256, database["SHA256"][sha256][family_index]))
-    if md5 is not None and "MD5" in database:
-        if md5 in database["MD5"]:
-            results.append(("MD5", md5, database["MD5"][md5][family_index]))
-    if serial is not None and "serial_number" in database:
-        if serial in database["serial_number"]:
-            results.append(("serial_number", serial, database["serial_number"][serial][family_index]))
+    for hash_type, value in (("SHA1", sha1), ("SHA256", sha256), ("MD5", md5), ("serial_number", serial)):
+        if value is not None and value in database.get(hash_type, {}):
+            results.append((hash_type, value, database[hash_type][value]))
     return results
+
+
+def identify_cert_list_format(file_path):
+    """Sniff whether a file is a CSCB JSON API response, a legacy CSCB CSV export, or a CertGraveyard CSV.
+
+    Returns:
+        str | None: "cscb_json", "cscb_csv" or "certgraveyard_csv", or None when unrecognized.
+    """
+    with open(file_path, "r", errors="replace") as f:
+        head = f.read(4096).lstrip()
+    if head.startswith("[") or head.startswith("{"):
+        return "cscb_json"
+    if head.startswith("#") and "code signing certificate blocklist" in head.lower():
+        return "cscb_csv"
+    first_line = head.split("\n", 1)[0]
+    if "Serial" in first_line and "Thumbprint" in first_line and "Malware" in first_line:
+        return "certgraveyard_csv"
+    return None
+
+
+def normalize_cert_hex(value):
+    """Lowercase a hex serial/thumbprint and strip separators (spaces, colons, dashes).
+
+    Returns:
+        str: The normalized value, matching the hex digests LIEF produces for certificates.
+    """
+    return re.sub(r"[\s:-]", "", value.lower())
+
+
+def load_cscb_json(file_path, cscb):
+    """Load a MalwareBazaar CSCB list fetched from the API (query=get_cscb) into `cscb`."""
+    with open(file_path, "r") as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        data = data.get("data", [])
+    for entry in data:
+        family = entry.get("cscb_reason", "")
+        serial = normalize_cert_hex(entry.get("serial_number") or "")
+        thumbprint = normalize_cert_hex(entry.get("thumbprint") or "")
+        algorithm = entry.get("thumbprint_algorithm") or ""
+        if serial:
+            cscb["serial_number"][serial] = family
+        if thumbprint and algorithm:
+            cscb[algorithm][thumbprint] = family
+
+
+def load_cscb_csv(file_path, cscb):
+    """Load a legacy MalwareBazaar CSCB CSV export (bundled snapshot) into `cscb`."""
+    with open(file_path, "r", newline="") as csvfile:
+        cscbreader = csv.reader(csvfile, quoting=csv.QUOTE_ALL, skipinitialspace=True)
+        for row in cscbreader:
+            # Newer exports contain the column names as a regular row instead of a comment
+            if row[0].startswith("#") or row[0] == "time_stamp_utc":
+                continue
+            # row[1] = "serial_number"
+            # row[2] = "thumbprint"
+            # row[3] = "thumbprint_algorithm"
+            # row[-1] = "Reason"
+            cscb["serial_number"][normalize_cert_hex(row[1])] = row[-1]
+            cscb[row[3]][normalize_cert_hex(row[2])] = row[-1]
+
+
+def load_certgraveyard_csv(file_path, certgraveyard, log=None):
+    """Load a CertGraveyard revocation list CSV into `certgraveyard`."""
+    with open(file_path, "r") as csvfile:
+        certgraveyardreader = csv.reader(csvfile)
+        headers = next(certgraveyardreader)
+        serial_index = headers.index("Serial")
+        thumbprint_index = headers.index("Thumbprint")
+        family_index = headers.index("Malware")
+        for row in certgraveyardreader:
+            if row[0].startswith("#"):
+                continue
+            family = row[family_index]
+            certgraveyard["serial_number"][normalize_cert_hex(row[serial_index])] = family
+            thumbprint = normalize_cert_hex(row[thumbprint_index])
+            if len(thumbprint) == 32:
+                certgraveyard["MD5"][thumbprint] = family
+            elif len(thumbprint) == 40:
+                certgraveyard["SHA1"][thumbprint] = family
+            elif len(thumbprint) == 64:
+                certgraveyard["SHA256"][thumbprint] = family
+            elif len(thumbprint) != 0 and log is not None:
+                log.warning(f"Could not figure out thumbprint hash type for {row[thumbprint_index]}")
 
 
 def readable_size(value: int) -> str:
@@ -378,6 +458,61 @@ def readable_size(value: int) -> str:
 
 
 class PE(ServiceBase):
+    def __init__(self, config=None):
+        super().__init__(config)
+        # Code Signing Certificate Blocklist (CSCB) from MalwareBazaar and revocation list from
+        # CertGraveyard. Bundled snapshots are the baseline; when the updater is configured with
+        # fresh (possibly authenticated) sources, _load_rules() replaces them.
+        self.cscb = defaultdict(dict)
+        self.certgraveyard = defaultdict(dict)
+
+        bundled_dir = pathlib.Path(__file__).parent.resolve()
+        for file_name in ("cscb.csv", "cscb.json"):
+            bundled_cscb = os.path.join(bundled_dir, file_name)
+            if os.path.exists(bundled_cscb):
+                if identify_cert_list_format(bundled_cscb) == "cscb_json":
+                    load_cscb_json(bundled_cscb, self.cscb)
+                else:
+                    load_cscb_csv(bundled_cscb, self.cscb)
+                break
+        else:
+            self.log.warning("No bundled CSCB list found, waiting on updater for CSCB data")
+
+        bundled_certgraveyard = os.path.join(bundled_dir, "certgraveyard.csv")
+        if os.path.exists(bundled_certgraveyard):
+            load_certgraveyard_csv(bundled_certgraveyard, self.certgraveyard, self.log)
+        else:
+            self.log.warning("No bundled certgraveyard.csv found, waiting on updater for CertGraveyard data")
+
+    def _load_rules(self) -> None:
+        # Replace the bundled certificate blocklists with the data served by the updater
+        if not self.rules_directory or not os.path.exists(self.rules_directory):
+            return
+
+        cscb = defaultdict(dict)
+        certgraveyard = defaultdict(dict)
+        for file_path in [str(f) for f in pathlib.Path(self.rules_directory).rglob("*") if os.path.isfile(f)]:
+            try:
+                file_format = identify_cert_list_format(file_path)
+                if file_format == "cscb_json":
+                    load_cscb_json(file_path, cscb)
+                elif file_format == "cscb_csv":
+                    load_cscb_csv(file_path, cscb)
+                elif file_format == "certgraveyard_csv":
+                    load_certgraveyard_csv(file_path, certgraveyard, self.log)
+                else:
+                    self.log.debug(f"Ignoring unrecognized update file {file_path}")
+            except Exception as e:
+                self.log.error(f"Could not load certificate blocklist {file_path}: {e}")
+
+        # Keep the current data (bundled or previous update) for any list the update does not cover
+        if cscb:
+            self.cscb = cscb
+            self.log.info(f"Loaded {len(cscb['serial_number'])} CSCB entries from the updater")
+        if certgraveyard:
+            self.certgraveyard = certgraveyard
+            self.log.info(f"Loaded {len(certgraveyard['serial_number'])} CertGraveyard entries from the updater")
+
     def start(self):
         self.log.debug("Starting PE")
         # Loading Rich header resolutions
@@ -387,43 +522,6 @@ class PE(ServiceBase):
                 if line and line[0] != "#":
                     k, v = line.split(" ", 1)
                     self.rich_header_entries[k] = v
-
-        # Loading Code Signing Certificate Blocklist (CSCB)
-        self.cscb = defaultdict(dict)
-        with open(os.path.join(pathlib.Path(__file__).parent.resolve(), "cscb.csv"), "r", newline="") as csvfile:
-            cscbreader = csv.reader(csvfile, quoting=csv.QUOTE_ALL, skipinitialspace=True)
-            for row in cscbreader:
-                if row[0].startswith("#"):
-                    continue
-                # row[1] = "serial_number"
-                # row[2] = "thumbprint"
-                # row[3] = "thumbprint_algorithm"
-                # row[-1] = "Reason"
-                self.cscb["serial_number"][row[1]] = row
-                self.cscb[row[3]][row[2]] = row
-
-        # Loading Revocation list from CertCentral
-        self.certcentral = defaultdict(dict)
-        with open(os.path.join(pathlib.Path(__file__).parent.resolve(), "certcentral.csv"), "r") as csvfile:
-            certcentralreader = csv.reader(csvfile)
-            headers = next(certcentralreader)
-            serial_index = headers.index("Serial")
-            # It looks to only have MD5 thumbprints
-            thumbprint_index = headers.index("Thumbprint")
-            self.certcentral_reason_index = headers.index("Malware")
-            for row in certcentralreader:
-                if row[0].startswith("#"):
-                    continue
-                self.certcentral["serial_number"][row[serial_index].lower()] = row
-                lthumb = len(row[thumbprint_index])
-                if lthumb == 32:
-                    self.certcentral["MD5"][row[thumbprint_index].lower()] = row
-                elif lthumb == 40:
-                    self.certcentral["SHA1"][row[thumbprint_index].lower()] = row
-                elif lthumb == 64:
-                    self.certcentral["SHA256"][row[thumbprint_index].lower()] = row
-                elif lthumb != 0:
-                    self.log.warning(f"Could not figure out thumbprint hash type for {row[thumbprint_index]}")
 
         self.identify = forge.get_identify(use_cache=os.environ.get("PRIVILEGED", "false").lower() == "true")
 
@@ -2064,17 +2162,12 @@ class PE(ServiceBase):
                         sub_sub_sub_res.add_item("Verification", extracted_cert_info["is_trusted"])
 
                     cscb_results = lookup_signer_family(
-                        self.cscb, -1, sha1_hex, sha256_hex, md5_hex, extracted_cert_info["serial_number"]
+                        self.cscb, sha1_hex, sha256_hex, md5_hex, extracted_cert_info["serial_number"]
                     )
-                    certcentral_results = lookup_signer_family(
-                        self.certcentral,
-                        self.certcentral_reason_index,
-                        sha1_hex,
-                        sha256_hex,
-                        md5_hex,
-                        extracted_cert_info["serial_number"],
+                    certgraveyard_results = lookup_signer_family(
+                        self.certgraveyard, sha1_hex, sha256_hex, md5_hex, extracted_cert_info["serial_number"]
                     )
-                    if cscb_results or certcentral_results:
+                    if cscb_results or certgraveyard_results:
                         heur = Heuristic(29)
                         heur_section = ResultTableSection(heur.name, heuristic=heur)
                         for element in cscb_results:
@@ -2084,14 +2177,14 @@ class PE(ServiceBase):
                                 )
                             )
                             heur_section.add_tag("attribution.family", element[2])
-                        for element in certcentral_results:
+                        for element in certgraveyard_results:
                             heur_section.add_row(
                                 TableRow(
                                     {
                                         "Type": element[0],
                                         "Value": element[1],
                                         "Family": element[2],
-                                        "Source": "CertCentral",
+                                        "Source": "CertGraveyard",
                                     }
                                 )
                             )
