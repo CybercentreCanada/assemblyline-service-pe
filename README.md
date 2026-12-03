@@ -12,13 +12,28 @@ This is a replacement for the original PEFile service of AssemblyLine.
 
 # Dependencies
 This service uses the LIEF library.
-It also downloads the latest version of the Rich Header compiler information from https://github.com/dishather/richprint/blob/master/comp_id.txt
-And the latest version of MalwareBazaar's Code Signing Certificate Blocklist from https://bazaar.abuse.ch/export/csv/cscb/
-When building the docker container.
+It also downloads the latest version of the Rich Header compiler information from https://github.com/dishather/richprint/blob/master/comp_id.txt when building the docker container.
 
 It also incorporate the ordlookup files from https://github.com/erocarrera/pefile/tree/master/ordlookup
 And the statically built c release of https://github.com/NextronSystems/gimphash
 Those last two are statically built in the module and may need to be updated once in a while.
+
+## Certificate blocklists
+
+The service flags PE files signed with known-bad certificates (heuristic 29) using two lists:
+
+- MalwareBazaar's [Code Signing Certificate Blocklist (CSCB)](https://bazaar.abuse.ch/api/#cscb)
+- [CertGraveyard](https://certgraveyard.org/)'s revoked code signing certificate list
+
+Both lists are kept up to date by the service updater (see `update_config` in `service_manifest.yml`);
+snapshots bundled with the service are used until the updater runs. The CertGraveyard snapshot is
+refreshed when the docker image is built (falling back to the committed copy if the endpoint is
+unreachable), so deployments without internet access still get data as fresh as their build.
+
+Downloading the CSCB list requires a free abuse.ch account. To enable it, create an account at
+https://auth.abuse.ch/, generate an Auth-Key, then in the Assemblyline UI set the `Auth-Key` header
+of the `cscb` update source (Administration > Services > PE > Updates) to your key, replacing the
+`<REPLACE_ME>` placeholder. The CertGraveyard list requires no authentication.
 
 ## Image variants and tags
 
@@ -60,13 +75,29 @@ Ceci est un remplacement direct pour le service original d'Assemblyline nommé P
 
 # Dépendances
 Ce service utilise la librarie LIEF.
-Ce service télécharge aussi la dernière version du `Rich Header compiler information` provenant de https://github.com/dishather/richprint/blob/master/comp_id.txt
-Ainsi que la dernière version du `Code Signing Certificate Blocklist` de MalwareBazaar provenant de https://bazaar.abuse.ch/export/csv/cscb/
-Lors que l'image docker est construite.
+Ce service télécharge aussi la dernière version du `Rich Header compiler information` provenant de https://github.com/dishather/richprint/blob/master/comp_id.txt lorsque l'image docker est construite.
 
 Ce service comprend aussi les fichier composant l'outil ordlookup provenant de https://github.com/erocarrera/pefile/tree/master/ordlookup
 Ainsi qu'une version statiquement compilée de https://github.com/NextronSystems/gimphash en C
 Ces deux derniers sont statiquement compilés dans le module et devraient être mises à jour périodiquement.
+
+## Listes de blocage de certificats
+
+Le service détecte les fichiers PE signés avec des certificats malveillants connus (heuristique 29) à l'aide de deux listes:
+
+- La [Code Signing Certificate Blocklist (CSCB)](https://bazaar.abuse.ch/api/#cscb) de MalwareBazaar
+- La liste de certificats de signature de code révoqués de [CertGraveyard](https://certgraveyard.org/)
+
+Ces deux listes sont maintenues à jour par le service de mise à jour (voir `update_config` dans
+`service_manifest.yml`); des copies incluses avec le service sont utilisées jusqu'à sa première exécution.
+La copie CertGraveyard est rafraîchie lors de la construction de l'image docker (avec repli sur la copie
+du dépôt si le point d'accès est injoignable), de sorte que les déploiements sans accès internet
+disposent de données aussi récentes que leur image.
+
+Le téléchargement de la liste CSCB nécessite un compte abuse.ch gratuit. Pour l'activer, créez un compte à
+https://auth.abuse.ch/, générez une clé (`Auth-Key`), puis dans l'interface d'Assemblyline, remplacez la
+valeur `<REPLACE_ME>` de l'en-tête `Auth-Key` de la source `cscb` (Administration > Services > PE > Mises à jour)
+par votre clé. La liste CertGraveyard ne nécessite aucune authentification.
 
 ## Variantes et étiquettes d'image
 

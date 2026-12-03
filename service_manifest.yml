@@ -267,7 +267,7 @@ heuristics:
   - description: >-
       Different sources of information contain badlisted or revoked certificates. PE contains the following:
       MalwareBazaar maintains a list of code signing certificates used by threat actors to sign malware. Code signing certificates are dumped by ReversingLabs A1000 Malware Analysis Platform and manually vetted by abuse.ch.
-      CertCentral research and revoke code signing certificate seen in the wild by malware authors.
+      CertGraveyard research and revoke code signing certificate seen in the wild by malware authors.
     filetype: "executable/windows"
     heur_id: 29
     name: Badlisted certificate
@@ -340,3 +340,32 @@ docker_config:
   image: ${REGISTRY}cccs/assemblyline-service-pe:$SERVICE_TAG
   cpu_cores: 1.0
   ram_mb: 2048
+
+dependencies:
+  updates:
+    container:
+      allow_internet_access: true
+      command: ["python", "-m", "pe.update_server"]
+      image: ${REGISTRY}cccs/assemblyline-service-pe:$SERVICE_TAG
+      ports: ["5003"]
+      environment:
+        - name: MAX_REQUESTS
+          value: 0
+    run_as_core: True
+
+update_config:
+  generates_signatures: false
+  wait_for_update: false
+  update_interval_seconds: 86400 # 24 hours
+  sources:
+    - name: cscb
+      uri: https://mb-api.abuse.ch/api/v1/
+      fetch_method: POST
+      data: query=get_cscb
+      headers:
+        - name: Content-Type
+          value: application/x-www-form-urlencoded
+        - name: Auth-Key
+          value: <REPLACE_ME>
+    - name: certgraveyard
+      uri: https://certgraveyard.org/api/download_csv
